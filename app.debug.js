@@ -103,12 +103,17 @@
   }
 
   function getWcProjectId() {
-    if (window.__WC_PROJECT_ID__) return window.__WC_PROJECT_ID__;
+    if (window.__WC_PROJECT_ID__) return String(window.__WC_PROJECT_ID__);
     try {
-      return new URL(location.href).searchParams.get('wc') || '';
-    } catch {
-      return '';
-    }
+      var p = new URL(location.href).searchParams.get('wc');
+      if (p) return p;
+    } catch (_) {}
+    try {
+      var tg = window.Telegram && window.Telegram.WebApp;
+      var sp = tg && tg.initDataUnsafe && tg.initDataUnsafe.start_param;
+      if (sp && sp.indexOf('wc_') === 0) return sp.slice(3);
+    } catch (_) {}
+    return '';
   }
 
   function truncateAddr(a) {
@@ -121,18 +126,40 @@
     if (el) el.textContent = addr ? truncateAddr(addr) : 'Connect Wallet';
   }
 
-  async function ensureAdapters() {
-    var ns = window.TronWalletAdapters || window.tronWalletAdapters || {};
-    var TronLinkAdapter = ns.TronLinkAdapter || (ns.adapters && ns.adapters.TronLinkAdapter);
-    var WalletConnectAdapter =
-      ns.WalletConnectAdapter || (ns.adapters && ns.adapters.WalletConnectAdapter);
-    if (!TronLinkAdapter) return null;
-    var adapters = [];
+  function getAdapterNamespace() {
+    return (
+      window.tronwalletAdapter ||
+      window.TronWalletAdapters ||
+      window.tronWalletAdapters ||
+      {}
+    );
+  }
+
+  function pickAdapter(ns, name) {
+    if (!ns) return null;
+    return ns[name] || (ns.adapters && ns.adapters[name]) || null;
+  }
+
+  function isMobileLike() {
     try {
-      adapters.push(new TronLinkAdapter());
+      if (isTelegramWebApp()) return true;
+      var ua = navigator.userAgent || '';
+      if (/Android|iPhone|iPad|iPod|Mobile|Telegram/i.test(ua)) return true;
+      if (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) return true;
     } catch (_) {}
+    return false;
+  }
+
+  async function ensureAdapters() {
+    var ns = getAdapterNamespace();
+    var TronLinkAdapter = pickAdapter(ns, 'TronLinkAdapter');
+    var WalletConnectAdapter = pickAdapter(ns, 'WalletConnectAdapter');
     var projectId = getWcProjectId();
-    if (WalletConnectAdapter && projectId) {
+    var mobile = isMobileLike();
+    var adapters = [];
+
+    function addWc() {
+      if (!WalletConnectAdapter || !projectId) return;
       try {
         adapters.push(
           new WalletConnectAdapter({
@@ -151,41 +178,68 @@
         );
       } catch (_) {}
     }
-    return adapters;
+
+    function addTronLink() {
+      if (!TronLinkAdapter) return;
+      try {
+        adapters.push(new TronLinkAdapter());
+      } catch (_) {}
+    }
+
+    // Mobile/TG: no injected TronLink -> WC first so the modal opens.
+    if (mobile) {
+      addWc();
+      addTronLink();
+    } else {
+      addTronLink();
+      addWc();
+    }
+
+    return adapters.length ? adapters : null;
   }
 
   async function connectWallet() {
     try {
-      if (window.tronLink && window.tronLink.request) {
-        try {
-          await window.tronLink.request({ method: 'tron_requestAccounts' });
-        } catch (_) {}
+      // Injected TronLink only exists on desktop browsers.
+      if (!isMobileLike()) {
+        if (window.tronLink && window.tronLink.request) {
+          try {
+            await window.tronLink.request({ method: 'tron_requestAccounts' });
+          } catch (_) {}
+        }
+        if (window.tronWeb && window.tronWeb.defaultAddress && window.tronWeb.defaultAddress.base58) {
+          connectedAddress = window.tronWeb.defaultAddress.base58;
+          adapter = { tronWeb: window.tronWeb, name: 'TronLink' };
+          setHeaderConnected(connectedAddress);
+          try {
+            localStorage.setItem('tron_adapter', 'TronLink');
+          } catch (_) {}
+          return connectedAddress;
+        }
       }
-      if (window.tronWeb && window.tronWeb.defaultAddress && window.tronWeb.defaultAddress.base58) {
-        connectedAddress = window.tronWeb.defaultAddress.base58;
-        adapter = { tronWeb: window.tronWeb, name: 'TronLink' };
-        setHeaderConnected(connectedAddress);
-        try {
-          localStorage.setItem('tron_adapter', 'TronLink');
-        } catch (_) {}
-        return connectedAddress;
-      }
+
       var adapters = await ensureAdapters();
       if (adapters && adapters.length) {
         for (var i = 0; i < adapters.length; i++) {
+          var a = adapters[i];
           try {
-            await adapters[i].connect();
-            if (adapters[i].address) {
-              connectedAddress = adapters[i].address;
-              adapter = adapters[i];
+            await a.connect();
+            if (a.address) {
+              connectedAddress = a.address;
+              adapter = a;
               setHeaderConnected(connectedAddress);
               try {
-                localStorage.setItem('tron_adapter', adapters[i].name || 'adapter');
+                localStorage.setItem('tron_adapter', a.name || 'adapter');
               } catch (_) {}
               return connectedAddress;
             }
           } catch (_) {}
         }
+      }
+
+      if (!getWcProjectId()) {
+        toast('WalletConnect', 'Missing WalletConnect project ID.', 'error');
+        return null;
       }
       toast('Wallet', 'Open TronLink or a WalletConnect wallet and try again.', 'error');
       return null;
